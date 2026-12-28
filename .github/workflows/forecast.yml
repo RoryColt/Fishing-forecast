@@ -1,0 +1,142 @@
+name: Fetch forecasts
+on:
+  push:
+    branches-ignore: [data]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */6 * * *"
+permissions:
+  contents: write
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Fetch from Open-Meteo
+        shell: python
+        run: |
+          import json, os, time, urllib.request, datetime
+          FC = "https://api.open-meteo.com/v1/forecast"
+          MA = "https://marine-api.open-meteo.com/v1/marine"
+          now = lambda: datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+          def get(base, pts, **q):
+              q["latitude"] = ",".join(str(a) for a, b in pts)
+              q["longitude"] = ",".join(str(b) for a, b in pts)
+              url = base + "?" + "&".join(k + "=" + str(v).replace("/", "%2F") for k, v in q.items())
+              for i in range(4):
+                  try:
+                      with urllib.request.urlopen(url, timeout=60) as r:
+                          d = json.load(r)
+                      return d if isinstance(d, list) else [d]
+                  except Exception as e:
+                      print("retry", i, e)
+                      time.sleep(20 * (i + 1))
+              raise SystemExit("Could not fetch " + base)
+
+          def rnd(a, n=0):
+              return [None if x is None else round(x, n) if n else round(x) for x in a]
+
+          def save(path, d):
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, "w") as f:
+                  json.dump(d, f, separators=(",", ":"))
+
+          # ---- Kenton ----
+          TZ = "Africa/Johannesburg"
+          P = [(-33.66,26.90),(-33.745,26.67),(-33.78,26.56),(-33.55,27.17),(-33.36,27.52),(-33.20,27.74),
+               (-33.85,26.30),(-33.80,25.90),(-34.0,25.72),(-33.06,27.95),(-32.88,28.17),(-32.74,28.42)]
+          a = get(FC, P, hourly="wind_speed_10m,wind_gusts_10m,wind_direction_10m,precipitation",
+                  wind_speed_unit="kn", timezone=TZ, past_days=3, forecast_days=6)
+          b = get(MA, P, hourly="wave_height,wave_period,wave_direction,sea_level_height_msl,sea_surface_temperature",
+                  timezone=TZ, past_days=3, forecast_days=6)
+          pts = []
+          for x, y in zip(a, b):
+              h, m = x["hourly"], y["hourly"]
+              pts.append(dict(w=rnd(h["wind_speed_10m"]), g=rnd(h["wind_gusts_10m"]), d=rnd(h["wind_direction_10m"]),
+                              p=rnd(h["precipitation"], 1), hs=rnd(m["wave_height"], 1), tp=rnd(m["wave_period"], 1),
+                              wd=rnd(m["wave_direction"]), sl=rnd(m["sea_level_height_msl"], 2),
+                              sst=rnd(m["sea_surface_temperature"], 1)))
+          t = a[0]["hourly"]["time"]
+          save("out/kenton/snapshot.json", dict(start=t[0], n=len(t), at=now(), pts=pts))
+
+          W = ["ecmwf_ifs", "gfs_seamless", "icon_seamless"]
+          V = ["ecmwf_wam", "ncep_gfswave025", "dwd_gwam"]
+          a = get(FC, P, hourly="wind_speed_10m,wind_gusts_10m,wind_direction_10m", models=",".join(W),
+                  wind_speed_unit="kn", timezone=TZ, forecast_days=6)
+          b = get(MA, P, hourly="wave_height", models=",".join(V), timezone=TZ, forecast_days=6)
+          save("out/kenton/models.json", dict(start=a[0]["hourly"]["time"][0], step=3, at=now(), p=[
+              [[rnd(x["hourly"]["wind_speed_10m_" + w][::3]), rnd(x["hourly"]["wind_gusts_10m_" + w][::3]),
+                rnd(x["hourly"]["wind_direction_10m_" + w][::3]), rnd(y["hourly"]["wave_height_" + v][::3], 1)]
+               for w, v in zip(W, V)] for x, y in zip(a, b)]))
+
+          CELLS = ("-404,323 -404,324 -405,321 -405,322 -405,323 -405,324 -406,317 -406,318 -406,319 -406,320 -406,321 "
+                   "-406,322 -406,323 -406,324 -407,317 -407,318 -407,319 -407,320 -407,321 -407,322 -407,323 -407,324 "
+                   "-408,317 -408,318 -408,319 -408,320 -408,321 -408,322 -408,323 -408,324 -409,307 -411,307 -414,307 "
+                   "-407,309 -409,309 -412,309 -406,311 -408,311 -411,311 -406,313 -408,313 -411,313 -406,315 -408,315 "
+                   "-411,315 -404,325 -405,325 -408,325 -403,326 -404,326 -407,326 -401,328 -403,328 -406,328 -400,330 "
+                   "-402,330 -405,330 -399,332 -401,332 -404,332 -398,334 -400,334 -403,334 -408,309 -410,309 -397,335 "
+                   "-399,335 -402,335 -396,338 -398,337 -401,337 -395,338 -397,338 -400,338 -394,339 -396,339 -399,339 "
+                   "-393,341 -395,341 -398,341 -392,343 -394,343 -397,343")
+          C = [tuple(round(int(n) / 12, 4) for n in c.split(",")) for c in CELLS.split()]
+          F = ["wave_height", "wave_period", "wave_direction", "swell_wave_height", "swell_wave_period",
+               "swell_wave_direction", "wind_wave_height", "wind_wave_period", "wind_wave_direction"]
+          p, start = [], None
+          for i in range(0, len(C), 20):
+              part = C[i:i + 20]
+              for (la, lo), r in zip(part, get(MA, part, hourly=",".join(F), timezone=TZ, forecast_days=6)):
+                  start = r["hourly"]["time"][0]
+                  p.append(dict(la=la, lo=lo, v=[rnd(r["hourly"][f][::3], 0 if "direction" in f else 1) for f in F]))
+          save("out/kenton/waves.json", dict(start=start, step=3, at=now(),
+               f=["h", "t", "d", "sh", "st", "sd", "wh", "wt", "wd"], p=p))
+
+          # ---- Nelson ----
+          TZ = "Pacific/Auckland"
+          N = dict(tb=(-41.1,173.25), buoy=(-40.915,173.13), gb=(-40.72,172.88), fp=(-40.88,173.86),
+                   du=(-40.83,173.85), ms=(-41.0,174.15), pu=(-41.36,174.2), kk=(-42.43,173.74))
+          S = dict(tb=(-40.95,173.15), buoy=(-40.915,173.13), gb=(-40.70,172.90), fp=(-40.85,173.75),
+                   du=(-40.76,173.75), ms=(-41.0,174.15), pu=(-41.33,174.22), kk=(-42.45,173.75))
+          q = dict(timezone=TZ, past_days=1, forecast_days=5)
+          a = get(FC, list(N.values()), wind_speed_unit="kn", hourly="wind_speed_10m,wind_gusts_10m,"
+                  "wind_direction_10m,precipitation,cloud_cover,pressure_msl", **q)
+          H = "wave_height,wave_period,wave_direction,sea_surface_temperature"
+          b = get(MA, list(N.values()), hourly=H, **q)
+          c = get(MA, list(S.values()), hourly=H, **q)
+          d = get(FC, [N["buoy"]], wind_speed_unit="kn", hourly="wind_speed_10m,wind_direction_10m",
+                  models="best_match,gfs_seamless,icon_seamless,ecmwf_ifs025,jma_seamless,gem_seamless", **q)
+          e = get(MA, [N["buoy"]], hourly="wave_height", models="best_match,ecmwf_wam025,ncep_gfswave025", **q)
+          save("out/nelson/openmeteo.json", dict(at=now(), points=N, sea_points=S,
+               wind={k: x["hourly"] for k, x in zip(N, a)}, sea={k: x["hourly"] for k, x in zip(N, b)},
+               sea_open={k: x["hourly"] for k, x in zip(S, c)},
+               learned_wind=d[0]["hourly"], learned_sea=e[0]["hourly"]))
+
+          # ---- Checks: stop here, keeping the last good data, if anything looks wrong ----
+          bad = [i for i, z in enumerate(pts) if any(x is None for x in z["w"]) or sum(x is None for x in z["hs"]) > 6]
+          if len(pts) != 12 or len(p) != 83 or bad:
+              raise SystemExit("Data incomplete: " + str((len(pts), len(p), bad)))
+
+          def works(url):
+              try:
+                  r = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                  with urllib.request.urlopen(r, timeout=30) as f:
+                      return f.status
+              except Exception as x:
+                  return str(x)[:80]
+          save("out/status.json", dict(at=now(), buoy_site=works("https://southislandwaves.co.nz/"),
+               metservice=works("https://www.metservice.com/marine/coastal/locations/abel"),
+               windguru=works("https://www.windguru.cz/6754")))
+          with open("out/README.md", "w") as f:
+              f.write("Forecast numbers for two personal fishing pages. Weather data by Open-Meteo.com (CC BY 4.0). Not for navigation.\n")
+          print("All fetched")
+      - name: Save to the data branch
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd out
+          git init -q -b data
+          git config user.name "forecast-bot"
+          git config user.email "forecast-bot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Forecast $(date -u +'%Y-%m-%d %H:%M') UTC"
+          git push -q -f "https://x-access-token:$TOKEN@github.com/$REPO.git" data
